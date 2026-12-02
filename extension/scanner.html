@@ -1,0 +1,26 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>PhishGuard ML — QR scanner</title>
+<link rel="stylesheet" href="qr.css"><link rel="stylesheet" href="scanner.css"></head>
+<body>
+  <main>
+    <header><span class="logo">🛡️</span><h1>PhishGuard ML · QR scanner</h1></header>
+    <p class="sub">Check where a QR code really leads before you open it. Everything runs on your device.</p>
+
+    <div class="tools">
+      <button id="cam" class="primary">📷 Use camera</button>
+      <label class="btn">🖼️ Choose image<input id="file" type="file" accept="image/*" multiple hidden></label>
+    </div>
+
+    <div id="videoBox" hidden>
+      <video id="video" playsinline muted></video>
+      <div class="hint">Hold the QR code in front of the camera…</div>
+    </div>
+
+    <div id="drop">Drop an image here, or press <kbd>Ctrl</kbd>+<kbd>V</kbd> to paste a screenshot</div>
+    <div id="status"></div>
+    <section id="results"></section>
+  </main>
+  <script src="lib/jsQR.js"></script>
+  <script src="qr.js"></script>
+  <script src="scanner.js"></script>
+</body></html>

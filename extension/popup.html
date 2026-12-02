@@ -1,0 +1,33 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><link rel="stylesheet" href="popup.css"><link rel="stylesheet" href="qr.css"></head>
+<body>
+  <header><span class="logo">🛡️</span><strong>PhishGuard ML</strong></header>
+  <section id="card" class="card loading">
+    <div id="verdict">Analyzing…</div>
+    <div id="site"></div>
+    <div class="gauge"><div id="fill"></div></div>
+    <div id="score"></div>
+  </section>
+  <section id="models" hidden>
+    <div class="row"><span>🌲 Random Forest</span><b id="rf"></b></div>
+    <div class="row"><span>⚡ XGBoost</span><b id="xgb"></b></div>
+  </section>
+  <ul id="reasons"></ul>
+  <button id="trustBtn" hidden></button>
+  <section id="qr">
+    <div class="qr-title">🔳 Scan a QR code</div>
+    <div class="qr-btns">
+      <button id="scanPage">QR on this page</button>
+      <button id="openScanner">📷 Camera / image</button>
+    </div>
+    <div id="qrOut"></div>
+  </section>
+  <details><summary>Check another URL</summary>
+    <div class="manual"><input id="url" placeholder="https://example.com/login"><button id="go">Check</button></div>
+    <div id="manualOut"></div>
+  </details>
+  <footer>Runs 100% on your device. No URLs are sent anywhere.</footer>
+  <script src="lib/jsQR.js"></script>
+  <script src="qr.js"></script>
+  <script src="popup.js"></script>
+</body></html>

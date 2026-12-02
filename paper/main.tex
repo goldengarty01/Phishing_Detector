@@ -1,0 +1,748 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{url}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{multirow}
+\usepackage[hidelinks]{hyperref}
+
+\graphicspath{{figures/}}
+\renewcommand{\algorithmicrequire}{\textbf{Input:}}
+\renewcommand{\algorithmicensure}{\textbf{Output:}}
+\newcommand{\feat}[1]{\texttt{#1}}
+
+\def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em
+    T\kern-.1667em\lower.7ex\hbox{E}\kern-.125emX}}
+
+\begin{document}
+
+\title{PhishGuard ML: On-Device Phishing Domain Detection in the Browser with a Random Forest--XGBoost Ensemble, and What a Shortcut-Free Evaluation Reveals}
+
+\author{
+\IEEEauthorblockN{Your Name}
+\IEEEauthorblockA{
+Department of Computer Science and Engineering\\
+Your University Name\\
+Dehradun, India\\
+your.email@example.com
+}
+}
+
+\maketitle
+
+\begin{abstract}
+Phishing remains the most frequently reported category of cybercrime: the Anti-Phishing Working Group (APWG) observed about 3.8~million phishing attacks in 2025, and QR-code lures (``quishing'') grew sharply during the same year. This paper presents \emph{PhishGuard ML}, a Chrome extension that classifies the registered domain of every visited page and every scanned QR code entirely on the user's device, with no server and no network lookups. The detector averages a Random Forest (80 trees) and an XGBoost model (150 trees) trained on 16 lexical features of the registered domain from the public PhiUSIIL dataset. The trees are exported to a 3.3~MB JSON file and evaluated in plain JavaScript, reproducing Python predictions to within $10^{-6}$ with zero verdict changes. Inference takes about 53~$\mu$s per URL. A key contribution is a dataset audit: every legitimate URL in PhiUSIIL is a bare \texttt{https://www.} home page, so a conventional full-URL model reaches 99.8\% accuracy while labelling \texttt{github.com/torvalds/linux} and \texttt{en.wikipedia.org} as phishing with probability 1.0. Restricting the model to the domain removes this shortcut, and the honest performance on 39,605 unseen domains is much lower than the dataset literature suggests: ROC-AUC 0.865, and at the deployed ``suspicious'' threshold 97.0\% precision, 54.8\% recall, and a 0.88\% false-positive rate. Ablation and subgroup analyses show that the model depends heavily on a smoothed suffix-risk prior, detects all phishing on free-hosting platforms but only 29\% on ordinary domains, and wrongly flags legitimate sites on \texttt{github.io}, \texttt{vercel.app}, and \texttt{netlify.app}. A character n-gram baseline outperforms the tree ensemble on AUC (0.894). The paper argues that domain-level, on-device detection is a useful privacy-preserving safety net, but only when its evaluation is free of collection artifacts and its limitations are communicated to users.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Phishing detection, malicious URL classification, browser extension, random forest, XGBoost, on-device inference, QR-code phishing, dataset bias, shortcut learning.
+\end{IEEEkeywords}
+
+%=====================================================================
+\section{Introduction}
+%=====================================================================
+Phishing persuades a person to open a deceptive link and then disclose credentials, payment details, or one-time passwords. It is cheap to launch, easy to scale, and still effective. The APWG recorded 1,003,924 phishing attacks in the first quarter of 2025 and 1,130,393 in the second, for roughly 3.8~million attacks in the year~\cite{apwg2025q1,apwg2025q2,apwg2025q3,apwg2025q4}. Phishing and spoofing were again the most-reported crime type to the FBI's Internet Crime Complaint Center (IC3) in 2025~\cite{ic3_2025}. Verizon's 2025 Data Breach Investigations Report lists phishing among the three most common initial-access vectors for breaches~\cite{verizon2025}. Attackers are also moving to channels that conventional e-mail filters do not inspect. Kaspersky reported a roughly fivefold increase in QR-code phishing e-mails in the second half of 2025~\cite{kaspersky2025qr}, and the APWG highlighted rising QR-code lures in its Q1~2025 report~\cite{apwg2025q1}.
+
+Browsers already consult block lists such as Google Safe Browsing~\cite{googlesb}, but block lists are reactive. A phishing site has to be reported, verified, and propagated before it is blocked, and most phishing campaigns do their damage in the first hours of a site's life~\cite{oest2020sunrise,oest2020phishtime}. Machine-learning classifiers that judge a URL from its text can, in principle, warn about a site the first time anyone sees it. Many published URL classifiers report accuracies above 99\% on public benchmarks~\cite{prasad2024phiusiil,sahingoz2019}. These numbers rarely survive contact with real browsing, and one reason is that benchmark datasets often let a model separate the classes using how the data were collected rather than what makes a site malicious~\cite{arp2022dos,geirhos2020shortcut}.
+
+This paper describes the design, implementation, and evaluation of \emph{PhishGuard ML}, a Manifest~V3 Chrome extension built as a student project. It makes four contributions:
+\begin{itemize}
+    \item \textbf{A complete on-device system.} Every page load and every scanned QR code is scored locally by a Random Forest~\cite{breiman2001rf} and XGBoost~\cite{chen2016xgboost} ensemble that has been compiled into flat arrays and evaluated in JavaScript. A three-level policy (safe / suspicious / dangerous) drives a toolbar badge and a blocking warning, and the user can override any verdict.
+    \item \textbf{A dataset audit and a shortcut demonstration.} In PhiUSIIL~\cite{prasad2024phiusiil}, 100\% of legitimate URLs are bare HTTPS home pages. A full-URL model exploiting this reaches 99.8\% accuracy yet flags major legitimate sites. We therefore restrict the model to the registered domain.
+    \item \textbf{A leakage-resistant evaluation.} The evaluation deduplicates by registered domain, uses domain-disjoint splits and train-only target encoding, adds five repeated splits, baselines (including a learned character n-gram model), ablations, subgroup analysis, and deployment measurements.
+    \item \textbf{An honest error analysis.} The analysis shows where the deployed model succeeds, where it fails, and why. These findings inform how such tools should be presented to users.
+\end{itemize}
+
+The rest of the paper is organised as follows. Section~\ref{sec:related} reviews related work. Section~\ref{sec:threat} states the threat model and requirements. Section~\ref{sec:data} audits the dataset. Section~\ref{sec:method} describes features and models. Section~\ref{sec:system} presents the extension. Section~\ref{sec:eval} reports results. Section~\ref{sec:discussion} discusses limitations, and Section~\ref{sec:conclusion} concludes.
+
+%=====================================================================
+\section{Background and Related Work}\label{sec:related}
+%=====================================================================
+\subsection{The Phishing Landscape}
+Table~\ref{tab:landscape} summarises recent measurements from industry and law-enforcement sources. Two trends matter for the design of PhishGuard ML. First, attackers increasingly host phishing pages on free website builders and application platforms (for example \texttt{web.app}, \texttt{weebly}, \texttt{repl.co}) and on cheap new generic top-level domains (gTLDs). The Interisle Phishing Landscape studies report large shares of phishing domains in new gTLDs and extensive abuse of subdomain and hosting services~\cite{interisle2025}. Second, QR codes move the link off the screen where a user would normally hover over it, which defeats URL inspection by e-mail gateways and by the user~\cite{kaspersky2025qr}.
+
+\begin{table}[t]
+\caption{Recent Phishing Statistics Motivating This Work}
+\label{tab:landscape}
+\centering
+\footnotesize
+\begin{tabular}{@{}p{2.15cm}p{5.85cm}@{}}
+\toprule
+Source & Reported figure \\
+\midrule
+APWG Q1--Q4 2025~\cite{apwg2025q1,apwg2025q2,apwg2025q3,apwg2025q4} & 1,003,924 / 1,130,393 / 892,494 / 853,244 attacks per quarter; $\approx$3.8\,M in 2025 vs.\ 3.76\,M in 2024 \\
+FBI IC3 2025~\cite{ic3_2025} & Phishing/spoofing: most-reported crime type (191,561 complaints); total reported cybercrime losses $\approx$US\$20.9\,B \\
+Verizon DBIR 2025~\cite{verizon2025} & Phishing $\approx$16\% of breach initial-access vectors; human element in $\approx$60\% of breaches \\
+Kaspersky 2025~\cite{kaspersky2025qr} & $\approx$5$\times$ growth in QR-code phishing e-mails in H2 2025 \\
+Interisle 2025~\cite{interisle2025} & Phishing concentrated in a small set of TLDs, registrars, and hosting/subdomain providers \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{URL-Based Phishing Detection}
+\emph{Block lists} such as Google Safe Browsing and PhishTank are precise but reactive. Oest~\emph{et al.} measured substantial delays before phishing URLs were listed and showed that evasive sites can avoid listing altogether~\cite{oest2020phishtime,oest2020sunrise}.
+
+\emph{Lexical and host-based classifiers} began with Ma~\emph{et al.}, who combined bag-of-words URL tokens with WHOIS and DNS properties~\cite{ma2009beyond}. Later work used hand-crafted features with SVMs, random forests, and gradient-boosted trees~\cite{sahoo2017survey,sahingoz2019,mamun2016lexical}. Mohammad~\emph{et al.} released one of the first widely reused phishing-website feature datasets~\cite{mohammad2014}. Tree ensembles remain strong baselines on tabular features because they model non-linear interactions with little tuning~\cite{breiman2001rf,chen2016xgboost}.
+
+\emph{Deep-learning URL models} learn representations directly from characters or words. Bahnsen~\emph{et al.} applied LSTMs to raw URLs~\cite{bahnsen2017}. URLNet combined character- and word-level CNNs~\cite{le2018urlnet}. Transformer encoders~\cite{vaswani2017attention} and recurrent networks~\cite{hochreiter1997lstm} have since been applied to the same task. \emph{Content and visual approaches} such as VisualPhishNet~\cite{abdelnabi2020visualphishnet} and Phishpedia~\cite{lin2021phishpedia} compare page screenshots with protected brands. They are more robust to lexical evasion but need the page to be rendered and a reference brand list.
+
+\subsection{PhiUSIIL and Evaluation Pitfalls}
+PhiUSIIL~\cite{prasad2024phiusiil} contains 235,795 URLs (134,850 legitimate, 100,945 phishing) with 54 URL and page features. It is distributed through UCI and Mendeley under CC~BY~4.0. Its authors report 99.24\% accuracy with incremental training and 99.79\% with pre-training. Arp~\emph{et al.} catalogue pitfalls that inflate such numbers in security ML: sampling bias, spurious correlations, data snooping, and inappropriate baselines~\cite{arp2022dos}. Geirhos~\emph{et al.} describe the general phenomenon of \emph{shortcut learning}~\cite{geirhos2020shortcut}, and Kaufman~\emph{et al.} formalise data leakage~\cite{kaufman2012leakage}. Temporal and spatial bias have been shown to inflate malware classifier results~\cite{pendlebury2019tesseract}. Section~\ref{sec:data} shows that PhiUSIIL exhibits a strong collection shortcut, and the rest of the design follows from that finding.
+
+\begin{table}[t]
+\caption{Positioning Against Representative Approaches}
+\label{tab:positioning}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Approach & Zero-day & On-device & No page fetch & QR \\
+\midrule
+Block list (Safe Browsing)~\cite{googlesb} & -- & partial & \checkmark & -- \\
+Lexical+host ML~\cite{ma2009beyond} & \checkmark & -- & -- & -- \\
+Deep URL models~\cite{le2018urlnet,bahnsen2017} & \checkmark & possible & \checkmark & -- \\
+Visual similarity~\cite{lin2021phishpedia} & \checkmark & -- & -- & -- \\
+\textbf{PhishGuard ML (ours)} & \checkmark & \checkmark & \checkmark & \checkmark \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:positioning} positions our work. PhishGuard ML deliberately trades accuracy for privacy and independence: it never sends a URL off the device and never contacts the destination server.
+
+%=====================================================================
+\section{Threat Model and Requirements}\label{sec:threat}
+%=====================================================================
+\textbf{Adversary.} The attacker controls a phishing page and chooses its URL. The attacker can register new domains in any TLD, create subdomains on free hosting platforms, use HTTPS, insert brand names and security-themed words, use internationalised (punycode) names, and distribute the link by e-mail, chat, social media, or QR code. The attacker may also compromise a legitimate, long-lived domain. We do not assume the attacker can tamper with the browser or the extension.
+
+\textbf{Scope.} The detector judges only the registered domain, so it cannot see page content. It is intended as an extra safety net alongside browser block lists, not as a replacement.
+
+\textbf{Requirements.} We set the following requirements:
+\begin{itemize}
+\item R1, \emph{privacy}: no URL, page, or image leaves the device.
+\item R2, \emph{safety}: the detector never fetches the URL being judged, so it cannot be abused for server-side request forgery or for contacting attacker infrastructure.
+\item R3, \emph{latency}: scoring must finish before the user can type into the page.
+\item R4, \emph{low false-positive rate}: blocking warnings on legitimate sites erode trust and train users to click through~\cite{akhawe2013warningland}.
+\item R5, \emph{user control}: the user can override and remember decisions.
+\item R6, \emph{parity}: browser predictions must equal the evaluated Python model.
+\end{itemize}
+
+%=====================================================================
+\section{Dataset Audit}\label{sec:data}
+%=====================================================================
+\subsection{A Collection Shortcut in PhiUSIIL}
+We audited the raw URLs before engineering any features. Fig.~\ref{fig:audit} and Table~\ref{tab:audit} show that the two classes were collected in structurally different ways. Every one of the 134,850 legitimate URLs uses HTTPS, begins with \texttt{www.}, and has no path or query. Among phishing URLs, only 48.7\% use HTTPS, 41.4\% start with \texttt{www.}, and 28.2\% have a path or query. In real browsing, almost every legitimate page view has a path (\texttt{github.com/user/repo}, \texttt{mail.google.com/mail/u/0/}). A model that learns ``has a path $\Rightarrow$ phishing'' therefore scores well on the benchmark and badly in a browser.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{audit}
+\caption{Structural properties of raw PhiUSIIL URLs by class. Legitimate URLs are uniformly bare \texttt{https://www.} home pages, which creates a label shortcut unrelated to maliciousness.}
+\label{fig:audit}
+\end{figure}
+
+\begin{table}[t]
+\caption{PhiUSIIL Audit and Preprocessing Statistics}
+\label{tab:audit}
+\centering
+\footnotesize
+\begin{tabular}{@{}lr@{}}
+\toprule
+Quantity & Value \\
+\midrule
+Raw URLs (legitimate / phishing) & 134,850 / 100,945 \\
+Median URL length (legitimate / phishing) & 27 / 34 chars \\
+Distinct registered domains & 198,171 \\
+Domains seen with both labels (dropped) & 148 \\
+Domains used (one row each) & 198,023 \\
+Phishing share after deduplication & 34.03\% \\
+Train / test domains (stratified 80/20) & 158,418 / 39,605 \\
+Distinct suffixes (TLD or platform) in train & 968 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Demonstrating the Shortcut}
+To quantify the problem, we trained a Random Forest with the same hyper-parameters as the deployed model on ten conventional full-URL features: lengths, dot, hyphen, slash and digit counts, an HTTPS flag, path and query length, and a \texttt{www} flag. We used a standard random 80/20 split of raw URLs. It reaches \textbf{99.81\% accuracy, F1 0.998, and ROC-AUC 0.998}, which is comparable to the published PhiUSIIL results. However, its most important features are the HTTPS flag (45\% of impurity importance), slash count (19\%), path length (17\%), and \texttt{www} (11\%). Table~\ref{tab:shortcut} shows the result: every everyday legitimate URL with a path receives probability 1.00, as does \texttt{news.ycombinator.com} (0.97), which lacks \texttt{www.}. Such a model is unusable in a browser. Headline accuracy is therefore not evidence of real-world usefulness on this dataset.
+
+\begin{table}[t]
+\caption{Phishing Probability for Real URLs: Shortcut Model vs.\ Deployed Domain Model (RF+XGB Mean)}
+\label{tab:shortcut}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lcc@{}}
+\toprule
+URL & Full-URL RF & Ours \\
+\midrule
+\texttt{github.com/torvalds/linux} & 1.00 & 0.20 \\
+\texttt{mail.google.com/mail/u/0/} & 1.00 & 0.20 \\
+\texttt{docs.python.org/3/} & 1.00 & 0.08 \\
+\texttt{en.wikipedia.org/wiki/Phishing} & 1.00 & 0.08 \\
+\texttt{www.amazon.in/gp/cart} & 1.00 & 0.38 \\
+\texttt{stackoverflow.com/questions/1} & 1.00 & 0.17 \\
+\texttt{news.ycombinator.com} & 0.97 & 0.18 \\
+\midrule
+\texttt{paypal-secure-login-verify.xyz/signin} & 1.00 & 0.99 \\
+\texttt{secure-update-account-4421.top} & 1.00 & 0.99 \\
+\texttt{my-bank-verify.firebaseapp.com} & 1.00 & 1.00 \\
+\texttt{paypal.com.account-confirm.info} & 1.00 & 0.93 \\
+\texttt{192.168.4.7/bank/login.php}$^\dagger$ & 1.00 & 1.00 \\
+\bottomrule
+\multicolumn{3}{@{}p{0.95\columnwidth}@{}}{\scriptsize $^\dagger$Model score only; the extension exempts private addresses before scoring (Section~\ref{sec:system}).}
+\end{tabular}
+\end{table}
+
+\subsection{Domain-Level Reformulation}
+Our remedy is to discard everything except the \emph{registered domain}, the part an attacker must register or rent. At this level the two classes are comparable: both are just names. Each URL is mapped to its registered domain (Algorithm~\ref{alg:split}). Rows are grouped by that domain, the 148 domains that appear with both labels are dropped, and one row is kept per domain. As a result, the 80/20 stratified split is \emph{domain-disjoint by construction}: no test domain, and no other URL from a test domain, is seen during training. This prevents the campaign-level leakage that random URL splits allow~\cite{kaufman2012leakage}.
+
+\begin{algorithm}[t]
+\caption{Registered-domain extraction (\texttt{split\_host})}
+\label{alg:split}
+\small
+\begin{algorithmic}[1]
+\REQUIRE URL $u$; platform suffix list $\mathcal{P}$ (37 entries); second-level set $\mathcal{S}$ (e.g.\ \texttt{co}, \texttt{ac}, \texttt{gov})
+\ENSURE (sld, suffix, isIP)
+\STATE $h \leftarrow$ lower-case hostname of $u$; convert IDN to punycode
+\STATE strip leading \texttt{www.}
+\IF{$h$ is an IPv4/IPv6 literal}
+  \RETURN $(h, \varepsilon, \TRUE)$
+\ENDIF
+\FORALL{$p \in \mathcal{P}$}
+  \IF{$h$ ends with ``.$p$''}
+    \RETURN (last label before $p$, $p$, \FALSE)
+  \ENDIF
+\ENDFOR
+\STATE $\ell \leftarrow$ labels of $h$; $n \leftarrow |\ell|$
+\IF{$n \geq 3$ \AND $\ell_{n-1} \in \mathcal{S}$ \AND $|\ell_n| = 2$}
+  \RETURN $(\ell_{n-2}, \ell_{n-1}.\ell_n, \FALSE)$ \COMMENT{e.g.\ \texttt{irctc.co.in}}
+\ENDIF
+\RETURN $(\ell_{n-1}, \ell_n, \FALSE)$
+\end{algorithmic}
+\end{algorithm}
+
+Free-hosting platforms are treated as public suffixes, in the spirit of the Public Suffix List~\cite{psl}. For example, \texttt{evil-login.web.app} is judged on the label \texttt{evil-login} with suffix \texttt{web.app}, rather than on the benign-looking \texttt{web.app}.
+
+%=====================================================================
+\section{Features and Models}\label{sec:method}
+%=====================================================================
+\subsection{Feature Set}
+Table~\ref{tab:features} lists the 16 features computed from the second-level label (SLD) and its suffix. They capture four kinds of signal:
+\begin{itemize}
+\item \emph{randomness}, from algorithmically generated names;
+\item \emph{stuffing}, from hyphens, digits, and security keywords;
+\item \emph{suffix risk};
+\item \emph{special hosts}, such as IP literals and punycode.
+\end{itemize}
+The Shannon entropy of the SLD $s$ with character frequencies $p_c$ is
+\begin{equation}
+H(s) = -\sum_{c \in s} p_c \log_2 p_c .
+\end{equation}
+
+\begin{table}[t]
+\caption{The 16 Domain Features (SLD = Second-Level Label)}
+\label{tab:features}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}ll@{}}
+\toprule
+Feature & Definition \\
+\midrule
+\feat{sld\_len}, \feat{reg\_len} & length of SLD; of SLD+suffix \\
+\feat{sld\_digits}, \feat{sld\_digit\_ratio} & count and share of digits in SLD \\
+\feat{sld\_hyphens} & number of hyphens \\
+\feat{sld\_other\_chars} & chars outside \texttt{[a-z0-9-]} \\
+\feat{sld\_entropy} & Shannon entropy $H$ of SLD \\
+\feat{sld\_max\_consonant\_run} & longest run of consonants \\
+\feat{sld\_vowel\_ratio} & share of vowels \\
+\feat{sld\_letter\_digit\_switches} & letter$\leftrightarrow$digit transitions \\
+\feat{suffix\_len}, \feat{suffix\_labels} & length and label count of suffix \\
+\feat{tld\_prob} & smoothed phishing rate of suffix (Eq.~\ref{eq:te}) \\
+\feat{is\_ip} & host is an IP literal \\
+\feat{kw\_in\_sld} & number of 20 keywords (login, verify, \dots) \\
+\feat{has\_punycode} & host contains \texttt{xn--} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Suffix Risk Prior}
+Suffixes (\texttt{com}, \texttt{top}, \texttt{co.in}, \texttt{web.app}, \dots) form a high-cardinality categorical variable. We encode each suffix $t$ by its smoothed phishing rate, a form of target encoding~\cite{micci2001}:
+\begin{equation}
+\mathrm{tld\_prob}(t) = \frac{k_t + m\,\pi}{n_t + m}, \label{eq:te}
+\end{equation}
+where $k_t$ and $n_t$ are the phishing and total counts of suffix $t$ \emph{in the training split only}, $\pi$ is the training phishing prior (0.340), and $m=20$ shrinks rare suffixes toward $\pi$. Unseen suffixes receive $\pi$. Computing Eq.~(\ref{eq:te}) on the training split only prevents the label leakage that would occur if test domains contributed to their own encoding.
+
+\subsection{Models and Ensemble}
+For a feature vector $\mathbf{x}$, the Random Forest with $T_r=80$ trees (maximum depth 14, at least 5 samples per leaf) outputs the mean of the leaf class frequencies:
+\begin{equation}
+p_{\mathrm{RF}}(\mathbf{x}) = \frac{1}{T_r}\sum_{t=1}^{T_r} v_t(\mathbf{x}).
+\end{equation}
+XGBoost~\cite{chen2016xgboost} with $T_x=150$ trees (depth 5, learning rate 0.1, row and column subsampling 0.85) sums leaf weights $w_t$ with a bias $b$ and applies the logistic function:
+\begin{equation}
+p_{\mathrm{XGB}}(\mathbf{x}) = \sigma\!\Big(b + \sum_{t=1}^{T_x} w_t(\mathbf{x})\Big), \qquad \sigma(z)=\frac{1}{1+e^{-z}}.
+\end{equation}
+The final score is the unweighted mean, $s(\mathbf{x}) = \tfrac{1}{2}\big(p_{\mathrm{RF}} + p_{\mathrm{XGB}}\big)$, which maps to a three-level decision:
+\begin{equation}
+\mathrm{level}(\mathbf{x}) =
+\begin{cases}
+\text{dangerous}, & s \geq \tau_d = 0.9,\\
+\text{suspicious}, & \tau_s = 0.7 \leq s < \tau_d,\\
+\text{safe}, & s < \tau_s .
+\end{cases}
+\label{eq:policy}
+\end{equation}
+Both thresholds lie well above 0.5 to satisfy R4. Section~\ref{sec:eval} shows what this choice costs in recall.
+
+\subsection{Training and Export Pipeline}
+Fig.~\ref{fig:pipeline} shows the training pipeline (\texttt{train.py}). The two tree models are flattened into parallel arrays (\texttt{feature}, \texttt{threshold}, \texttt{left}, \texttt{right}, \texttt{value}) with one root index per tree. XGBoost's base score is not exposed in its JSON tree dump, so we recover the bias $b$ as the median difference between XGBoost's own output margin and the summed leaf values over 300 test rows; the spread across rows is at floating-point noise level. Two details are essential for exact parity between Python and JavaScript. First, scikit-learn and XGBoost both compare features as 32-bit floats, so the JavaScript port rounds every feature with \texttt{Math.fround}. Second, the split operators differ: scikit-learn routes $x \leq \theta$ left, while XGBoost routes $x < \theta$ left. The training script also writes 400 test vectors, and \texttt{verify\_js.js} checks the port against them.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.92\columnwidth]{pipeline}
+\caption{Training and export pipeline. Blue: data preparation; orange: learning; green: export and verification.}
+\label{fig:pipeline}
+\end{figure}
+
+%=====================================================================
+\section{System Design: The PhishGuard ML Extension}\label{sec:system}
+%=====================================================================
+Fig.~\ref{fig:arch} shows the runtime architecture. The extension requests only the \texttt{storage} and \texttt{activeTab} permissions.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{architecture}
+\caption{Runtime architecture of PhishGuard ML. Page URLs and decoded QR payloads converge on a single scoring path in the service worker; no request ever leaves the browser.}
+\label{fig:arch}
+\end{figure*}
+
+\textbf{Page protection.} A content script runs at \texttt{document\_start} in the top frame and asks the service worker for a verdict. The service worker uses the sender URL provided by Chrome, not a value supplied by the page. It loads \texttt{model.json} once, filters out non-HTTP schemes and private or loopback addresses (\texttt{localhost}, \texttt{10/8}, \texttt{172.16/12}, \texttt{192.168/16}, \texttt{169.254/16}, \texttt{*.local}), computes the features, and returns the scores, level, registered domain, and human-readable reasons. The toolbar badge shows \textsf{OK}, \textsf{?}, or \textsf{!!}.
+
+For suspicious and dangerous pages, the content script inserts a full-screen overlay inside a \emph{closed} shadow root, so page scripts cannot restyle or remove it. It also sets the page body \texttt{inert}, which blocks clicks, typing, and scrolling until the user decides (Fig.~\ref{fig:ui}). The overlay offers three choices. \emph{Back to safety} navigates the tab away. \emph{Continue anyway} suppresses the warning for that domain until the browser closes, using session storage. \emph{I trust this site} adds the domain to a persistent allow-list (R5).
+
+\textbf{Explanations.} Alongside the score, the extension shows rule-based reasons computed from the URL:
+\begin{itemize}
+\item the connection is not HTTPS;
+\item user-info (``@'') trick;
+\item IP host;
+\item free hosting platform;
+\item sensitive words in the subdomain or domain;
+\item three or more subdomain labels;
+\item punycode;
+\item multiple hyphens;
+\item four or more consecutive digits.
+\end{itemize}
+These are \emph{not} explanations of the trees. They are transparent hints that help users understand a warning, and they are worded as observations rather than proof.
+
+\begin{figure*}[t]
+\centering
+\begin{minipage}[b]{0.43\textwidth}\centering
+\includegraphics[width=\linewidth]{ui_warn_danger.png}\\[-1pt]
+{\footnotesize (a) Blocking overlay for a ``dangerous'' domain}
+\end{minipage}\hfill
+\begin{minipage}[b]{0.205\textwidth}\centering
+\includegraphics[width=\linewidth]{ui_popup_danger.png}\\[-1pt]
+{\footnotesize (b) Popup verdict}
+\end{minipage}\hfill
+\begin{minipage}[b]{0.205\textwidth}\centering
+\includegraphics[width=\linewidth]{ui_popup_safe.png}\\[-1pt]
+{\footnotesize (c) Legitimate site}
+\end{minipage}
+\caption{User interface rendered from the extension's own \texttt{content.js} and \texttt{popup.html} with real model outputs. The overlay shows the mean score, both model scores, rule-based reasons, and three actions.}
+\label{fig:ui}
+\end{figure*}
+
+\textbf{QR-code scanning.} The popup can capture the visible tab, and a dedicated scanner page accepts webcam frames, image files, drag-and-drop, and pasted screenshots. Decoding uses the jsQR library~\cite{jsqr}. Because jsQR returns one code per pass, we paint over each detected code and rescan, finding up to six codes per image, with a second pass at 800~px for noisy images. Decoded text that looks like a link goes through the same scoring path. One QR-specific rule is added. A link shortener's own domain (for example \texttt{bit.ly}, which our model scores 0.58) is legitimate, so the model would call it safe, yet the shortener hides the real destination. Links on 20 known shorteners are therefore shown as ``destination hidden'' (Fig.~\ref{fig:qr}). The scanner never opens the link itself (R2).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.94\columnwidth]{ui_qr_cards.png}
+\caption{QR scanner results: a shortened link (destination hidden), a free-hosting phishing link, and a legitimate link.}
+\label{fig:qr}
+\end{figure}
+
+%=====================================================================
+\section{Experimental Evaluation}\label{sec:eval}
+%=====================================================================
+\subsection{Setup}
+All experiments reuse the project's own \texttt{features.py} and the hyper-parameters of \texttt{train.py} (seed 42). They were run with Python 3.14, scikit-learn 1.9.1, and XGBoost 3.4.1 on an AMD Ryzen~7 7840HS laptop with 15~GB RAM. JavaScript timings use Node.js 22.19. The test set contains 39,605 unseen domains (13,478 phishing, 26,127 legitimate).
+
+We compare five models:
+\begin{enumerate}
+\item a \emph{majority-class} baseline;
+\item a transparent \emph{heuristic} that flags IP hosts, platform suffixes, $\geq$2 hyphens, $\geq$4 consecutive digits, keywords, or punycode;
+\item \emph{logistic regression} on the same 16 standardised features;
+\item a learned-representation baseline: TF-IDF character 2--5-grams of the registered domain with logistic regression;
+\item RF, XGBoost, and their ensemble.
+\end{enumerate}
+We report precision, recall, F1, false-positive rate (FPR), ROC-AUC, and average precision (AP, the area under the PR curve), which is informative under class imbalance~\cite{davis2006prroc}. Because R4 makes the low-FPR region the one that matters, we also report recall at fixed FPRs of 1\% and 0.1\%.
+
+\subsection{Main Results}
+Table~\ref{tab:main} and Figs.~\ref{fig:roc}--\ref{fig:pr} present the results. Four observations stand out.
+
+\begin{table*}[t]
+\caption{Held-Out Results on 39,605 Unseen Domains (Threshold 0.5 Unless Stated)}
+\label{tab:main}
+\centering
+\footnotesize
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lcccccccc@{}}
+\toprule
+Model & Accuracy & Precision & Recall & F1 & FPR & ROC-AUC & AP & Recall @ FPR 1\% / 0.1\% \\
+\midrule
+Majority class & 0.660 & -- & 0.000 & 0.000 & 0.000 & 0.500 & 0.340 & -- \\
+Keyword/structure heuristic & 0.788 & 0.900 & 0.425 & 0.578 & 0.024 & 0.700 & 0.578 & -- \\
+Logistic regression (16 features) & 0.839 & 0.901 & 0.592 & 0.714 & 0.034 & 0.856 & 0.833 & 0.543 / 0.475 \\
+Char 2--5-gram TF-IDF + LR & \textbf{0.860} & 0.880 & \textbf{0.680} & \textbf{0.767} & 0.048 & \textbf{0.894} & \textbf{0.873} & \textbf{0.588} / \textbf{0.495} \\
+Random Forest & 0.845 & \textbf{0.936} & 0.585 & 0.720 & \textbf{0.021} & 0.865 & 0.842 & 0.555 / 0.492 \\
+XGBoost & 0.844 & 0.924 & 0.591 & 0.721 & 0.025 & 0.865 & 0.841 & 0.553 / 0.485 \\
+\textbf{Ensemble (deployed)} & 0.846 & 0.931 & 0.590 & 0.722 & 0.022 & 0.865 & 0.842 & 0.556 / 0.487 \\
+\midrule
+Ensemble @ $\tau_s=0.7$ (suspicious) & 0.840 & 0.970 & 0.548 & 0.700 & 0.0088 & \multicolumn{3}{c}{TP 7,383 \;|\; FP 229 \;|\; FN 6,095} \\
+Ensemble @ $\tau_d=0.9$ (dangerous) & 0.829 & 0.994 & 0.500 & 0.665 & 0.0015 & \multicolumn{3}{c}{TP 6,735 \;|\; FP 40 \;|\; FN 6,743} \\
+\midrule
+Ensemble @ 0.7, 5 random splits (mean $\pm$ sd) & -- & 0.974$\pm$0.001 & 0.547$\pm$0.003 & -- & 0.0074$\pm$0.0004 & 0.866$\pm$0.001 & 0.843$\pm$0.001 & -- \\
+\bottomrule
+\end{tabular}}
+\end{table*}
+
+\emph{(i) Honest performance is far below benchmark accuracy.} Once the shortcut is removed, all models plateau at roughly 0.86--0.89 AUC, compared with 0.998 for the shortcut model. Accuracy is a poor summary here, since the majority class alone already scores 66\%.
+
+\emph{(ii) The ensemble adds little over its members.} RF and XGBoost scores are almost identical (Pearson $r = 0.996$), so averaging them gives AUC 0.8652 against 0.8647 and 0.8646 individually. The ensemble's practical value is robustness to a bad fit of either model, not accuracy.
+
+\emph{(iii) A learned character representation is better.} The n-gram model achieves the highest AUC (0.894) and AP (0.873), and the best recall at both fixed FPRs. It learns sub-word patterns such as brand fragments and generated strings that the 16 summary statistics cannot express. At $\tau=0.5$ it has a higher FPR (4.8\%), so a fair comparison must be made at a matched FPR, as in the last column of Table~\ref{tab:main}. This result directly motivates the character-level models in Section~\ref{sec:future}.
+
+\emph{(iv) Results are stable.} Across five random domain-disjoint splits, the standard deviation is about 0.001 for AUC and precision, and 0.003 for recall.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{roc}
+\caption{ROC curves on the held-out domains. The three tree-based curves overlap almost completely.}
+\label{fig:roc}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{pr}
+\caption{Precision--recall curves; markers show the deployed operating points. The grey line is the 34\% phishing prevalence.}
+\label{fig:pr}
+\end{figure}
+
+\subsection{Threshold and Policy Analysis}
+Fig.~\ref{fig:thr} and Table~\ref{tab:thr} show the precision--recall trade-off of the ensemble. Above $\tau\approx 0.6$ precision rises quickly while recall falls slowly, because roughly half of the phishing domains receive scores near 1 (Fig.~\ref{fig:hist}). These are the ``easy'' platform-hosted and stuffed names. The remaining phishing domains are spread across the same score range as legitimate ones. Under the deployed policy of Eq.~(\ref{eq:policy}), the 39,605 test domains fall as follows (see also Fig.~\ref{fig:cm}):
+\begin{itemize}
+\item \emph{safe}: 25,898 legitimate and 6,095 phishing;
+\item \emph{suspicious}: 189 legitimate and 648 phishing;
+\item \emph{dangerous}: 40 legitimate and 6,735 phishing.
+\end{itemize}
+Only 0.15\% of legitimate domains therefore see the red warning. In absolute terms, a user who visits 100 distinct new legitimate domains would see about one orange warning, which we judge acceptable for a dismissible, remembered overlay.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{threshold}
+\caption{Ensemble precision, recall, and FPR ($\times$10) as functions of the threshold; dotted lines mark $\tau_s$ and $\tau_d$.}
+\label{fig:thr}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{score_hist}
+\caption{Distribution of ensemble scores (log scale). Half of all phishing domains score $>0.9$; the rest overlap with legitimate domains.}
+\label{fig:hist}
+\end{figure}
+
+\begin{table}[t]
+\caption{Ensemble Operating Points}
+\label{tab:thr}
+\centering
+\footnotesize
+\begin{tabular}{@{}cccccc@{}}
+\toprule
+$\tau$ & Precision & Recall & F1 & FPR & FP / FN \\
+\midrule
+0.3 & 0.762 & 0.695 & 0.727 & 11.18\% & 2,922 / 4,110 \\
+0.5 & 0.931 & 0.590 & 0.722 & 2.24\% & 586 / 5,528 \\
+0.6 & 0.959 & 0.564 & 0.711 & 1.24\% & 323 / 5,872 \\
+\textbf{0.7} & \textbf{0.970} & \textbf{0.548} & \textbf{0.700} & \textbf{0.88\%} & 229 / 6,095 \\
+0.8 & 0.987 & 0.523 & 0.684 & 0.37\% & 96 / 6,427 \\
+\textbf{0.9} & \textbf{0.994} & \textbf{0.500} & \textbf{0.665} & \textbf{0.15\%} & 40 / 6,743 \\
+0.95 & 0.998 & 0.476 & 0.644 & 0.05\% & 13 / 7,065 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{confusion}
+\caption{Confusion matrices at the two deployed thresholds (row-normalised percentages).}
+\label{fig:cm}
+\end{figure}
+
+The scores are only moderately calibrated (Brier score 0.117). Because the prevalence in real browsing is far below the 34\% in the test set, precision in deployment will be lower than Table~\ref{tab:thr} suggests. This is a further reason for the conservative thresholds.
+
+\subsection{What the Model Relies On}
+Fig.~\ref{fig:imp} shows that both models are dominated by the suffix risk prior \feat{tld\_prob} (51\% of XGBoost gain and 53\% of RF impurity importance), followed by \feat{suffix\_len} and digit features. Table~\ref{tab:ablation} confirms this. Removing \feat{tld\_prob} lowers AUC from 0.865 to 0.804 and recall at $\tau_s$ from 54.8\% to 43.0\%, and removing all suffix features lowers recall further to 39.5\%. By contrast, removing the keyword count or the four character-statistics features changes AUC by less than 0.004. The model is therefore, to a large extent, a learned reputation table for TLDs and hosting platforms, refined by name statistics.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{importance}
+\caption{Normalised feature importance of the two tree models.}
+\label{fig:imp}
+\end{figure}
+
+\begin{table}[t]
+\caption{Feature Ablation (Ensemble Retrained, $\tau=0.7$)}
+\label{tab:ablation}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Feature set & AUC & Prec. & Recall & FPR \\
+\midrule
+All 16 features & 0.865 & 0.970 & 0.548 & 0.88\% \\
+-- \feat{tld\_prob} & 0.804 & 0.978 & 0.430 & 0.51\% \\
+-- all suffix features (3) & 0.785 & 0.974 & 0.395 & 0.54\% \\
+-- keyword count & 0.863 & 0.972 & 0.543 & 0.82\% \\
+-- character statistics (4) & 0.862 & 0.973 & 0.539 & 0.76\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Subgroup Analysis}
+Table~\ref{tab:groups} breaks recall at $\tau_s$ down by host type and by suffix. The aggregate 54.8\% hides two very different populations. All 4,831 phishing domains on free-hosting platforms and all 34 IP hosts are caught. On \emph{ordinary} registered domains, however, recall is only 29.2\%, and it drops to 7.6\% for \texttt{.com}, 9.0\% for \texttt{.net}, and 0.4\% for \texttt{.org}. Crucially, the test set contains \emph{no legitimate domain} on any platform suffix and only one on \texttt{.top}. The perfect recall in these groups therefore cannot be accompanied by any measured false-positive rate. The dataset contains no evidence about how the model treats legitimate sites hosted on these platforms. Section~\ref{sec:cases} shows that it treats them badly.
+
+\begin{table}[t]
+\caption{Recall at $\tau_s=0.7$ by Subgroup of the Test Set}
+\label{tab:groups}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lrrcc@{}}
+\toprule
+Subgroup & \#Phish & \#Legit & Recall & FPR \\
+\midrule
+Free-hosting platform suffix & 4,831 & 0 & 100\% & n/a \\
+IP-address host & 34 & 0 & 100\% & n/a \\
+Ordinary registered domain & 8,613 & 26,127 & 29.2\% & 0.88\% \\
+\midrule
+\quad \texttt{.com} & 4,025 & 13,615 & 7.6\% & 0.37\% \\
+\quad \texttt{.net} & 354 & 793 & 9.0\% & 0.50\% \\
+\quad \texttt{.org} & 254 & 3,290 & 0.4\% & 0.00\% \\
+\quad \texttt{.top} & 254 & 1 & 100\% & -- \\
+\quad \texttt{web.app} / \texttt{firebaseapp.com} & 2,199 & 0 & 100\% & n/a \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Case Studies Beyond the Dataset}\label{sec:cases}
+Table~\ref{tab:cases} lists the deployed JavaScript model's verdicts on hand-picked URLs outside PhiUSIIL. Combosquatting with keywords (\texttt{accounts-google.com}, \texttt{microsoft-365-support.com}) and a punycode name are flagged. A single-character typosquat (\texttt{paypa1.com}) is not, because the model has no notion of brand similarity. The most serious failure is that legitimate developer and portfolio sites on \texttt{github.io}, \texttt{vercel.app}, and \texttt{netlify.app} are rated \emph{dangerous} at $\geq$0.99. These platforms appear in PhiUSIIL only as phishing hosts, so their suffix prior is 0.79--0.95. Indian banking and government domains (\texttt{sbi.co.in}, \texttt{hdfcbank.com}, \texttt{irctc.co.in}) are correctly marked safe, though \texttt{irctc.co.in} is close to the boundary at 0.50. The user-info trick (\texttt{user:pass@evil.com}) does not raise the score, because the model only sees the domain. The rule-based reason list does flag it.
+
+\begin{table}[t]
+\caption{Deployed Model on URLs Outside the Dataset}
+\label{tab:cases}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lcl@{}}
+\toprule
+URL (registered domain) & Score & Verdict \\
+\midrule
+\texttt{accounts-google.com} & 0.70 & suspicious \checkmark \\
+\texttt{microsoft-365-support.com} & 0.86 & suspicious \checkmark \\
+\texttt{xn--pypal-4ve.com} (punycode) & 0.94 & dangerous \checkmark \\
+\texttt{paypa1.com} (typosquat) & 0.65 & safe $\times$ \\
+\texttt{user:pass@evil.com} & 0.11 & safe $\times$ (reason shown) \\
+\texttt{bit.ly} (shortener) & 0.58 & safe; QR: ``hidden'' \\
+\midrule
+\texttt{facebook.github.io} & 0.999 & dangerous $\times$ \\
+\texttt{nextjs-blog.vercel.app} & 0.994 & dangerous $\times$ \\
+\texttt{my-portfolio.netlify.app} & 1.000 & dangerous $\times$ \\
+\texttt{sbi.co.in} / \texttt{hdfcbank.com} & 0.31 / 0.41 & safe \checkmark \\
+\texttt{irctc.co.in} & 0.50 & safe \checkmark{} (borderline) \\
+\texttt{upes.ac.in} & 0.04 & safe \checkmark \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Deployment Measurements}
+Table~\ref{tab:deploy} summarises the operational properties. Training both models takes about 5~s. The exported model holds 135,596 RF nodes and 6,440 XGBoost nodes in 3.28~MB of JSON, which is parsed once per service-worker start (about 50~ms). End-to-end scoring, from URL parsing through feature extraction to both models, takes 53~$\mu$s per URL in Node.js, measured over 20,000 calls. This is negligible compared with page-load time and satisfies R3. On 400 test vectors, the largest absolute difference from Python is $7.8\times10^{-7}$ (RF) and $1.3\times10^{-7}$ (XGBoost), with zero verdict changes, which satisfies R6.
+
+\begin{table}[t]
+\caption{Deployment Characteristics}
+\label{tab:deploy}
+\centering
+\footnotesize
+\begin{tabular}{@{}lr@{}}
+\toprule
+Property & Value \\
+\midrule
+Model file (\texttt{model.json}) & 3.28 MB \\
+Trees / nodes (RF) & 80 / 135,596 \\
+Trees / nodes (XGBoost) & 150 / 6,440 \\
+Model parse time (once) & $\approx$50 ms \\
+Scoring latency per URL (JS) & $\approx$53 $\mu$s \\
+Feature extraction per URL (Python) & $\approx$36 $\mu$s \\
+Max $|\Delta|$ JS vs.\ Python (RF / XGB) & $7.8{\times}10^{-7}$ / $1.3{\times}10^{-7}$ \\
+Verdict flips (400 vectors) & 0 \\
+Training time (both models) & $\approx$5 s \\
+Permissions & \texttt{storage}, \texttt{activeTab} \\
+Network requests per check & 0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+%=====================================================================
+\section{Discussion}\label{sec:discussion}
+%=====================================================================
+\subsection{Lessons}
+\textbf{Audit the data before the model.} The most consequential decision in this project, restricting the model to the domain, came from examining raw URLs rather than from any model comparison. A 99.8\%-accurate model would have produced a browser extension that warned on nearly every legitimate page with a path. We encourage authors who use PhiUSIIL, and URL datasets in general, to report the structural statistics in Table~\ref{tab:audit} and to test on real URLs outside the dataset.
+
+\textbf{Domain-level detection is a coarse but honest signal.} The detector reliably catches cheap, high-volume phishing infrastructure: random names, hyphen and digit stuffing, abused free hosts, and high-risk TLDs. This fits the observation that a few TLDs and hosting services carry much of the phishing load~\cite{interisle2025}. It cannot recognise phishing on convincing \texttt{.com} names or on compromised legitimate sites. These require page content, visual similarity~\cite{lin2021phishpedia}, or block lists.
+
+\textbf{Conservative thresholds are a product decision.} Choosing $\tau_s = 0.7$ instead of 0.5 gives up 4.2 points of recall to cut false positives by 61\% (from 586 to 229). Because overlays block interaction, and frequent false alarms teach users to click through~\cite{akhawe2013warningland}, we consider this trade worthwhile.
+
+\subsection{Limitations and Threats to Validity}
+\begin{itemize}
+\item \emph{Platform false positives.} The model labels whole hosting platforms as risky because the training data contain no legitimate examples on them. Mitigations include adding legitimate platform-hosted sites to training, capping the suffix prior for platforms, or shipping a small curated allow-list.
+\item \emph{No temporal split.} PhiUSIIL has no per-URL timestamps, so we could not train on older data and test on newer data~\cite{pendlebury2019tesseract}. Real drift is likely to reduce performance.
+\item \emph{Prevalence.} The 34\% phishing share in the test set is far higher than in real browsing, so measured precision is optimistic.
+\item \emph{Single dataset and source bias.} Legitimate domains may be biased toward popular sites, and phishing domains toward the feeds used by the dataset authors.
+\item \emph{Adaptive attackers.} The feature set is public and simple. An attacker who uses short, pronounceable \texttt{.com} names evades it.
+\item \emph{Heuristic explanations.} The reasons shown are rules, not attributions of the model's decision.
+\item \emph{Suffix parsing.} The bundled second-level list is a simplification of the full Public Suffix List~\cite{psl}.
+\end{itemize}
+
+\subsection{Ethics and Privacy}
+The extension processes URLs only in memory and keeps two lists of user-chosen domains in local and session storage. It sends no telemetry. The dataset is public under CC~BY~4.0. No live phishing pages were visited in this study; all case-study URLs were scored as strings only.
+
+\subsection{Future Work}\label{sec:future}
+\begin{enumerate}
+\item Replace the 16 summary features with a compact character-level model (n-gram, CNN, or small transformer) exported to ONNX or WebAssembly. The 0.894 AUC of the simple n-gram baseline suggests clear headroom.
+\item Add brand-similarity features, such as the edit distance to a list of protected brands, to catch typosquats like \texttt{paypa1.com}.
+\item Retrain with legitimate platform-hosted sites and timestamped feeds, and evaluate temporally.
+\item Optionally combine the score with an on-device copy of a block list, or with page-content signals obtained after the page has loaded, without sending data off the device.
+\item Run a user study of warning comprehension and click-through rates.
+\end{enumerate}
+
+%=====================================================================
+\section{Conclusion}\label{sec:conclusion}
+%=====================================================================
+PhishGuard ML shows that a useful phishing safety net can run entirely inside the browser. It scores each page and each QR code in about 53~$\mu$s, sends no data anywhere, gives users clear and overridable warnings, and reproduces the Python models exactly in JavaScript. Just as important, the project shows how easily URL-phishing benchmarks overstate performance. On PhiUSIIL, a conventional model reaches 99.8\% accuracy by learning how the legitimate URLs were collected. After that shortcut is removed, the honest result is an AUC of 0.865, with 97\% precision and 55\% recall at the deployed threshold. Recall is high on cheap infrastructure and low on ordinary domains, and the evaluation exposes a blind spot for legitimate sites on free hosting platforms. We hope these measured and openly reported numbers will be more useful to practitioners and students than another near-perfect benchmark score.
+
+\section*{Reproducibility}
+The extension source, training code (\texttt{training/}), and the scripts that produce every number and figure in this paper (\texttt{paper/experiments.py}, \texttt{paper/make\_diagrams.py}, with outputs in \texttt{paper/figures/results.json}) are included with the project. The PhiUSIIL dataset is available from the UCI Machine Learning Repository (ID~967).
+
+\begin{thebibliography}{00}
+
+\bibitem{apwg2025q1}
+Anti-Phishing Working Group, ``Phishing Activity Trends Report, 1st Quarter 2025,'' APWG, 2025. [Online]. Available: \url{https://docs.apwg.org/reports/apwg_trends_report_q1_2025.pdf}
+
+\bibitem{apwg2025q2}
+Anti-Phishing Working Group, ``Phishing Activity Trends Report, 2nd Quarter 2025,'' APWG, 2025. [Online]. Available: \url{https://docs.apwg.org/reports/apwg_trends_report_q2_2025.pdf}
+
+\bibitem{apwg2025q3}
+Anti-Phishing Working Group, ``Phishing Activity Trends Report, 3rd Quarter 2025,'' APWG, 2025. [Online]. Available: \url{https://docs.apwg.org/reports/apwg_trends_report_q3_2025.pdf}
+
+\bibitem{apwg2025q4}
+Anti-Phishing Working Group, ``Phishing Activity Trends Report, 4th Quarter 2025,'' APWG, Feb. 2026. [Online]. Available: \url{https://docs.apwg.org/reports/apwg_trends_report_q4_2025.pdf}
+
+\bibitem{ic3_2025}
+Federal Bureau of Investigation, Internet Crime Complaint Center, ``2025 Internet Crime Report,'' 2026. [Online]. Available: \url{https://www.ic3.gov/}
+
+\bibitem{verizon2025}
+Verizon, ``2025 Data Breach Investigations Report,'' 2025. [Online]. Available: \url{https://www.verizon.com/business/resources/reports/dbir/}
+
+\bibitem{kaspersky2025qr}
+Kaspersky, ``Kaspersky detected a fivefold surge in QR code phishing attacks in the second half of 2025,'' press release, 2026. [Online]. Available: \url{https://www.kaspersky.co.za/about/press-releases/kaspersky-detected-a-fivefold-surge-in-qr-code-phishing-attacks-in-the-second-half-of-2025}
+
+\bibitem{interisle2025}
+Interisle Consulting Group, ``Phishing Landscape 2025: An Annual Study of the Scope and Distribution of Phishing,'' Sep. 2025. [Online]. Available: \url{https://interisle.net/PhishingLandscape2025}
+
+\bibitem{googlesb}
+Google, ``Safe Browsing.'' [Online]. Available: \url{https://safebrowsing.google.com/}
+
+\bibitem{oest2020sunrise}
+A. Oest, P. Zhang, B. Wardman, E. Nunes, J. Burgis, A. Zand, K. Thomas, A. Doup\'e, and G.-J. Ahn, ``Sunrise to sunset: Analyzing the end-to-end life cycle and effectiveness of phishing attacks at scale,'' in \emph{Proc. 29th USENIX Security Symp.}, 2020, pp. 361--377.
+
+\bibitem{oest2020phishtime}
+A. Oest, Y. Safaei, P. Zhang, B. Wardman, K. Tyers, Y. Shoshitaishvili, A. Doup\'e, and G.-J. Ahn, ``PhishTime: Continuous longitudinal measurement of the effectiveness of anti-phishing blacklists,'' in \emph{Proc. 29th USENIX Security Symp.}, 2020, pp. 379--396.
+
+\bibitem{prasad2024phiusiil}
+A. Prasad and S. Chandra, ``PhiUSIIL: A diverse security profile empowered phishing URL detection framework based on similarity index and incremental learning,'' \emph{Computers \& Security}, vol. 136, Art. no. 103545, 2024, doi: 10.1016/j.cose.2023.103545.
+
+\bibitem{sahingoz2019}
+O. K. Sahingoz, E. Buber, O. Demir, and B. Diri, ``Machine learning based phishing detection from URLs,'' \emph{Expert Systems with Applications}, vol. 117, pp. 345--357, 2019.
+
+\bibitem{arp2022dos}
+D. Arp, E. Quiring, F. Pendlebury, A. Warnecke, F. Pierazzi, C. Wressnegger, L. Cavallaro, and K. Rieck, ``Dos and don'ts of machine learning in computer security,'' in \emph{Proc. 31st USENIX Security Symp.}, 2022, pp. 3971--3988.
+
+\bibitem{geirhos2020shortcut}
+R. Geirhos, J.-H. Jacobsen, C. Michaelis, R. Zemel, W. Brendel, M. Bethge, and F. A. Wichmann, ``Shortcut learning in deep neural networks,'' \emph{Nature Machine Intelligence}, vol. 2, no. 11, pp. 665--673, 2020.
+
+\bibitem{breiman2001rf}
+L. Breiman, ``Random forests,'' \emph{Machine Learning}, vol. 45, no. 1, pp. 5--32, 2001.
+
+\bibitem{chen2016xgboost}
+T. Chen and C. Guestrin, ``XGBoost: A scalable tree boosting system,'' in \emph{Proc. 22nd ACM SIGKDD Int. Conf. Knowledge Discovery and Data Mining}, 2016, pp. 785--794.
+
+\bibitem{ma2009beyond}
+J. Ma, L. K. Saul, S. Savage, and G. M. Voelker, ``Beyond blacklists: Learning to detect malicious web sites from suspicious URLs,'' in \emph{Proc. 15th ACM SIGKDD Int. Conf. Knowledge Discovery and Data Mining}, 2009, pp. 1245--1254.
+
+\bibitem{sahoo2017survey}
+D. Sahoo, C. Liu, and S. C. H. Hoi, ``Malicious URL detection using machine learning: A survey,'' arXiv:1701.07179, 2017.
+
+\bibitem{mamun2016lexical}
+M. S. I. Mamun, M. A. Rathore, A. H. Lashkari, N. Stakhanova, and A. A. Ghorbani, ``Detecting malicious URLs using lexical analysis,'' in \emph{Network and System Security (NSS)}, LNCS vol. 9955, Springer, 2016, pp. 467--482.
+
+\bibitem{mohammad2014}
+R. M. Mohammad, F. Thabtah, and L. McCluskey, ``Predicting phishing websites based on self-structuring neural network,'' \emph{Neural Computing and Applications}, vol. 25, no. 2, pp. 443--458, 2014.
+
+\bibitem{bahnsen2017}
+A. C. Bahnsen, E. C. Bohorquez, S. Villegas, J. Vargas, and F. A. Gonz\'alez, ``Classifying phishing URLs using recurrent neural networks,'' in \emph{Proc. APWG Symp. Electronic Crime Research (eCrime)}, 2017, pp. 1--8.
+
+\bibitem{le2018urlnet}
+H. Le, Q. Pham, D. Sahoo, and S. C. H. Hoi, ``URLNet: Learning a URL representation with deep learning for malicious URL detection,'' arXiv:1802.03162, 2018.
+
+\bibitem{vaswani2017attention}
+A. Vaswani \emph{et al.}, ``Attention is all you need,'' in \emph{Advances in Neural Information Processing Systems}, vol. 30, 2017.
+
+\bibitem{hochreiter1997lstm}
+S. Hochreiter and J. Schmidhuber, ``Long short-term memory,'' \emph{Neural Computation}, vol. 9, no. 8, pp. 1735--1780, 1997.
+
+\bibitem{abdelnabi2020visualphishnet}
+S. Abdelnabi, K. Krombholz, and M. Fritz, ``VisualPhishNet: Zero-day phishing website detection by visual similarity,'' in \emph{Proc. ACM SIGSAC Conf. Computer and Communications Security (CCS)}, 2020, pp. 1681--1698.
+
+\bibitem{lin2021phishpedia}
+Y. Lin, R. Liu, D. M. Divakaran, J. Y. Ng, Q. Z. Chan, Y. Lu, Y. Si, F. Zhang, and J. S. Dong, ``Phishpedia: A hybrid deep learning based approach to visually identify phishing webpages,'' in \emph{Proc. 30th USENIX Security Symp.}, 2021, pp. 3793--3810.
+
+\bibitem{kaufman2012leakage}
+S. Kaufman, S. Rosset, C. Perlich, and O. Stitelman, ``Leakage in data mining: Formulation, detection, and avoidance,'' \emph{ACM Trans. Knowledge Discovery from Data}, vol. 6, no. 4, pp. 1--21, 2012.
+
+\bibitem{pendlebury2019tesseract}
+F. Pendlebury, F. Pierazzi, R. Jordaney, J. Kinder, and L. Cavallaro, ``TESSERACT: Eliminating experimental bias in malware classification across space and time,'' in \emph{Proc. 28th USENIX Security Symp.}, 2019, pp. 729--746.
+
+\bibitem{akhawe2013warningland}
+D. Akhawe and A. P. Felt, ``Alice in Warningland: A large-scale field study of browser security warning effectiveness,'' in \emph{Proc. 22nd USENIX Security Symp.}, 2013, pp. 257--272.
+
+\bibitem{psl}
+Mozilla Foundation, ``Public Suffix List.'' [Online]. Available: \url{https://publicsuffix.org/}
+
+\bibitem{micci2001}
+D. Micci-Barreca, ``A preprocessing scheme for high-cardinality categorical attributes in classification and prediction problems,'' \emph{ACM SIGKDD Explorations Newsletter}, vol. 3, no. 1, pp. 27--32, 2001.
+
+\bibitem{davis2006prroc}
+J. Davis and M. Goadrich, ``The relationship between precision-recall and ROC curves,'' in \emph{Proc. 23rd Int. Conf. Machine Learning (ICML)}, 2006, pp. 233--240.
+
+\bibitem{jsqr}
+C. Ewing \emph{et al.}, ``jsQR: A pure JavaScript QR code reading library,'' GitHub repository. [Online]. Available: \url{https://github.com/cozmo/jsQR}
+
+\end{thebibliography}
+
+\end{document}
