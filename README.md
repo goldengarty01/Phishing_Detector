@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # PhishGuard ML — phishing detector (Random Forest + XGBoost) as a Chrome extension
 
 ## Install in Chrome
@@ -44,3 +45,7 @@ The model therefore only looks at the domain, where the two classes are comparab
 AUC 0.865. It catches obviously bad domains (random names, hyphen/digit stuffing, free-host abuse, IP hosts) but
 cannot catch phishing on convincing-looking or compromised domains — that needs page-content signals or a blocklist.
 Use it as an extra safety net, not your only defence.
+=======
+# Phishing_Detector
+The project focuses on privacy-preserving detection, lightweight inference, and a more realistic evaluation of machine-learning-based phishing detection. It also examines dataset bias and model limitations to avoid relying on misleading accuracy scores.
+>>>>>>> a172e221bbf7b06906a7d3353d9b97727d6ce909
